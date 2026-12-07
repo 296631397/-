@@ -20,6 +20,10 @@
     <string>1.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>读取系统日历中的生日，显示在月历组件上</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>读取系统日历中的生日，显示在月历组件上</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key>
