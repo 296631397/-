@@ -14,7 +14,6 @@ jobs:
       - name: Show toolchain
         run: |
           xcodebuild -version
-          xcodebuild -showsdks | grep -i iphone
 
       - name: Install xcodegen
         run: brew install xcodegen
@@ -34,19 +33,46 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
-            build
+            build 2>&1 | tail -60
 
-      - name: Collect .appex
+      - name: Build inject dylib
+        run: |
+          xcodebuild \
+            -project RedCalendarWidget.xcodeproj \
+            -target ETBirthExport \
+            -sdk iphoneos \
+            -configuration Release \
+            SYMROOT="$PWD/build" \
+            OBJROOT="$PWD/build/obj" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tail -60
+
+      - name: Collect
         run: |
           mkdir -p out
-          echo "--- build tree ---"
+          echo "--- appex ---"
           find build -maxdepth 3 -name "*.appex" -print
+          echo "--- dylib ---"
+          find build -maxdepth 3 -name "*.dylib" -print
+
           APPEX=$(find build -maxdepth 3 -name "RedCalendarWidgetExtension.appex" -print -quit)
-          if [ -z "$APPEX" ]; then echo "未找到 appex"; exit 1; fi
+          if [ -z "$APPEX" ]; then echo "ERROR: appex not found"; exit 1; fi
           cp -R "$APPEX" out/
+
+          DYLIB=$(find build -maxdepth 3 -name "ETBirthExport.dylib" -type f -not -path "*.dSYM/*" -print -quit)
+          if [ -n "$DYLIB" ]; then
+            cp "$DYLIB" out/ETBirthExport.dylib
+            echo "--- dylib filetype (6=ok 10=dsym) ---"
+            file "$DYLIB"
+          else
+            echo "WARN: ETBirthExport.dylib not found"
+          fi
+
           ls -la out/
 
       - uses: actions/upload-artifact@v4
         with:
           name: RedCalendarWidgetExtension
-          path: out/RedCalendarWidgetExtension.appex
+          path: out/
