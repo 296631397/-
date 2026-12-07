@@ -27,3 +27,26 @@ targets:
         CODE_SIGNING_ALLOWED: NO
         CODE_SIGNING_REQUIRED: NO
         CODE_SIGN_IDENTITY: ""
+
+  ETBirthExport:
+    type: library.dynamic
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Inject
+    dependencies:
+      - sdk: Foundation.framework
+      - sdk: UIKit.framework
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cn.etouch.ecalendar.ipad.ETBirthExport
+        PRODUCT_NAME: ETBirthExport
+        MACH_O_TYPE: mh_dylib
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+        CLANG_ENABLE_OBJC_ARC: YES
+        IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
