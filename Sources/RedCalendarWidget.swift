@@ -4,6 +4,201 @@ import AppIntents
 import EventKit
 
 // ============================================================
+// 生日数据源
+//
+// 一、源码内置表（真实数据，从 App 的 mydb 导出）
+// 二、App Group 里的 zwnl_birthdays.txt（你可自己加，不用重编译）
+// 三、系统「生日」日历（通讯录生成）
+//
+// 格式说明：每条含 名字 / 阳历-农历 / 月 / 日
+// 农历的会在显示时按当前年份换算成公历
+// ============================================================
+
+struct BirthItem {
+    let name: String
+    let isLunar: Bool
+    let month: Int
+    let day: Int
+}
+
+/// 一、源码内置表 —— 从 App 数据库 mydb/ecalendarBaseTable 导出的真实数据
+/// 筛选条件：lineType=2 且 cycle=1（每年重复的生日/纪念日）
+enum ManualBirthdays {
+    static let items: [BirthItem] = [
+        BirthItem(name: "结婚纪念日", isLunar: false, month: 1,  day: 16),
+        BirthItem(name: "张德连",     isLunar: true,  month: 1,  day: 22),
+        BirthItem(name: "李思沁",     isLunar: true,  month: 7,  day: 9),
+        BirthItem(name: "李通",       isLunar: true,  month: 7,  day: 9),
+        BirthItem(name: "爸爸",       isLunar: true,  month: 7,  day: 13),
+        BirthItem(name: "李铭洋",     isLunar: true,  month: 7,  day: 24),
+        BirthItem(name: "妈妈",       isLunar: true,  month: 10, day: 27),
+        BirthItem(name: "奶奶",       isLunar: true,  month: 11, day: 17),
+    ]
+}
+
+/// 二、App Group 里的 txt（两个文件，都会读并合并）
+///   zwnl_birthdays.txt    ← ETBirthExport 注入模块自动从 App 数据库导出，别手改
+///   manual_birthdays.txt  ← 你自己加的，加人只改这个
+/// 每行一条，# 开头注释。支持：
+///   01-16 结婚纪念日          ← 默认阳历
+///   阳历 01-16 结婚纪念日
+///   农历 10-27 妈妈           ← 农历（会自动按年份换算）
+enum FileBirthdays {
+    static let autoFileName = "zwnl_birthdays.txt"
+    static let manualFileName = "manual_birthdays.txt"
+    static let groupIDs = ["group.tang0508qq", "group.tang0508qqzz", "group.tang0508qq0"]
+    private static let seps = CharacterSet(charactersIn: " ,\t，、|")
+
+    static func loadItems() -> [BirthItem] {
+        for g in groupIDs {
+            guard let base = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: g) else { continue }
+            var items: [BirthItem] = []
+            var found = false
+            for fn in [autoFileName, manualFileName] {
+                let url = base.appendingPathComponent(fn)
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                found = true
+                items.append(contentsOf: parse(text))
+            }
+            if found { return items }
+        }
+        return []
+    }
+
+    static func parse(_ text: String) -> [BirthItem] {
+        var out: [BirthItem] = []
+        for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+
+            var lunar = false
+            if line.hasPrefix("农历") {
+                lunar = true
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("阳历") {
+                line = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+            }
+
+            let parts = line.components(separatedBy: seps).filter { !$0.isEmpty }
+            guard parts.count >= 2 else { continue }
+
+            let seg = parts[0].split(separator: "-")
+            guard seg.count >= 2 else { continue }
+            guard let m = Int(seg[seg.count - 2]), let d = Int(seg[seg.count - 1]) else { continue }
+            if m < 1 || m > 12 || d < 1 || d > 31 { continue }
+
+            let name = parts[1...].joined(separator: " ")
+            if !name.isEmpty {
+                out.append(BirthItem(name: name, isLunar: lunar, month: m, day: d))
+            }
+        }
+        return out
+    }
+}
+
+/// 把上面的条目按某一年换算成 ["yyyy-MM-dd": "名字"]
+enum BirthdayResolver {
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func resolve(year: Int, extra: [BirthItem]) -> [String: String] {
+        var items = FileBirthdays.loadItems()
+        if items.isEmpty { items = ManualBirthdays.items }
+        items.append(contentsOf: extra)
+
+        var out: [String: String] = [:]
+
+        var gcal = Calendar(identifier: .gregorian)
+        gcal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+
+        // 1) 阳历：直接定位
+        var hasLunar = false
+        for it in items where !it.isLunar {
+            var c = DateComponents()
+            c.year = year
+            c.month = it.month
+            c.day = it.day
+            if let d = gcal.date(from: c) {
+                out[fmt.string(from: d)] = it.name
+            }
+        }
+        for it in items where it.isLunar { hasLunar = true }
+
+        // 2) 农历：遍历整年，找农历月日匹配的那一天
+        if hasLunar {
+            let lunarItems = items.filter { $0.isLunar }
+            var chinese = Calendar(identifier: .chinese)
+            chinese.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+
+            var c = DateComponents()
+            c.year = year
+            c.month = 1
+            c.day = 1
+            guard var day = gcal.date(from: c) else { return out }
+            let end = gcal.date(byAdding: .year, value: 1, to: day) ?? day
+            let limit = 400
+            var guardCount = 0
+            while day < end && guardCount < limit {
+                let cm = chinese.component(.month, from: day)
+                let cd = chinese.component(.day, from: day)
+                for it in lunarItems where it.month == cm && it.day == cd {
+                    out[fmt.string(from: day)] = it.name
+                }
+                guard let next = gcal.date(byAdding: .day, value: 1, to: day) else { break }
+                day = next
+                guardCount += 1
+            }
+        }
+        return out
+    }
+}
+
+/// 三、系统「生日」日历（通讯录生成）—— 优先级最低
+enum SystemBirthdays {
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func fetch(year: Int, month: Int) -> [String: String] {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        var c = DateComponents()
+        c.year = year
+        c.month = month
+        c.day = 1
+        guard let start = cal.date(from: c),
+              let end = cal.date(byAdding: .month, value: 1, to: start) else { return [:] }
+
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .denied || status == .restricted || status == .notDetermined { return [:] }
+
+        let store = EKEventStore()
+        let cals = store.calendars(for: .event).filter { $0.type == .birthday }
+        guard !cals.isEmpty else { return [:] }
+
+        let pred = store.predicateForEvents(withStart: start, end: end, calendars: cals)
+        var out: [String: String] = [:]
+        for e in store.events(matching: pred) {
+            let n = e.title ?? ""
+            if n.isEmpty { continue }
+            let k = fmt.string(from: e.startDate)
+            if out[k] == nil { out[k] = n }
+        }
+        return out
+    }
+}
+
+// ============================================================
 // 状态存储
 // ============================================================
 
@@ -23,143 +218,7 @@ enum WidgetStore {
 }
 
 // ============================================================
-// 生日 · 第一层：App Group 里的 txt（你自己随时改，不用重编译）
-//
-// 文件名：zwnl_birthdays.txt
-// 放到 App 共享容器 group.tang0508qq 根目录（爱思助手 / iMazing / Filza）
-// 每行一条：# 开头是注释
-//   11-24 妈妈
-//   11-24,妈妈
-//   2026-11-24 妈妈
-// ============================================================
-
-enum FileBirthdays {
-    static let fileName = "zwnl_birthdays.txt"
-    static let groupIDs = ["group.tang0508qq", "group.tang0508qqzz"]
-    private static let seps = CharacterSet(charactersIn: " ,\t，、|")
-
-    static func load() -> [String: String] {
-        for g in groupIDs {
-            guard let base = FileManager.default
-                .containerURL(forSecurityApplicationGroupIdentifier: g) else { continue }
-            let url = base.appendingPathComponent(fileName)
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
-            let parsed = parse(text)
-            if !parsed.isEmpty { return parsed }
-        }
-        return [:]
-    }
-
-    static func parse(_ text: String) -> [String: String] {
-        var out: [String: String] = [:]
-        for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            if line.isEmpty || line.hasPrefix("#") { continue }
-            let parts = line.components(separatedBy: seps).filter { !$0.isEmpty }
-            guard parts.count >= 2 else { continue }
-
-            var md = parts[0]
-            let seg = md.split(separator: "-")
-            if seg.count == 3 {
-                md = "\(seg[1])-\(seg[2])"
-            } else if seg.count == 2 {
-                let m = Int(seg[0]) ?? 0
-                let d = Int(seg[1]) ?? 0
-                if m < 1 || m > 12 || d < 1 || d > 31 { continue }
-                md = String(format: "%02d-%02d", m, d)
-            } else {
-                continue
-            }
-            let name = parts[1...].joined(separator: " ")
-            if !name.isEmpty { out[md] = name }
-        }
-        return out
-    }
-}
-
-// ============================================================
-// 生日 · 第二层：编译进源码的表（改完要重新编译）
-// ============================================================
-
-enum ManualBirthdays {
-    static let list: [String: String] = [
-        "11-24": "妈妈",
-        "12-05": "张三",
-    ]
-
-    static func forMonth(year: Int, month: Int) -> [String: String] {
-        var out: [String: String] = [:]
-        for (md, name) in list {
-            let seg = md.split(separator: "-")
-            guard seg.count == 2, Int(seg[0]) == month else { continue }
-            out["\(year)-\(md)"] = name
-        }
-        return out
-    }
-}
-
-// ============================================================
-// 生日 · 第三层：系统「生日」日历（通讯录生成）
-// 优先级：txt > 源码表 > 系统日历
-// ============================================================
-
-enum BirthdaySource {
-    private static let fmt: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "yyyy-MM-dd"
-        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        f.locale = Locale(identifier: "en_US_POSIX")
-        return f
-    }()
-
-    static func fetch(year: Int, month: Int) -> [String: String] {
-        // 1) txt
-        var result: [String: String] = [:]
-        for (md, name) in FileBirthdays.load() {
-            let seg = md.split(separator: "-")
-            if seg.count == 2, Int(seg[0]) == month {
-                result["\(year)-\(md)"] = name
-            }
-        }
-
-        // 2) 源码表
-        for (k, v) in ManualBirthdays.forMonth(year: year, month: month) where result[k] == nil {
-            result[k] = v
-        }
-
-        // 3) 系统日历
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-        var comps = DateComponents()
-        comps.year = year
-        comps.month = month
-        comps.day = 1
-        guard let start = cal.date(from: comps),
-              let end = cal.date(byAdding: .month, value: 1, to: start) else {
-            return result
-        }
-
-        let store = EKEventStore()
-        let status = EKEventStore.authorizationStatus(for: .event)
-        if status == .denied || status == .restricted || status == .notDetermined {
-            return result
-        }
-        let birthdayCals = store.calendars(for: .event).filter { $0.type == .birthday }
-        guard !birthdayCals.isEmpty else { return result }
-
-        let pred = store.predicateForEvents(withStart: start, end: end, calendars: birthdayCals)
-        for e in store.events(matching: pred) {
-            let name = e.title ?? ""
-            if name.isEmpty { continue }
-            let key = fmt.string(from: e.startDate)
-            if result[key] == nil { result[key] = name }
-        }
-        return result
-    }
-}
-
-// ============================================================
-// 农历
+// 农历工具
 // ============================================================
 
 enum Lunar {
@@ -175,28 +234,26 @@ enum Lunar {
         return c
     }
 
-    static func dayNumber(_ date: Date) -> Int { chineseCalendar.component(.day, from: date) }
-    static func monthNumber(_ date: Date) -> Int { chineseCalendar.component(.month, from: date) }
+    static func dayNumber(_ d: Date) -> Int { chineseCalendar.component(.day, from: d) }
+    static func monthNumber(_ d: Date) -> Int { chineseCalendar.component(.month, from: d) }
 
-    static func dayText(_ date: Date) -> String {
-        let d = dayNumber(date)
-        return (1...30).contains(d) ? dayNames[d - 1] : ""
+    static func dayText(_ d: Date) -> String {
+        let n = dayNumber(d)
+        return (1...30).contains(n) ? dayNames[n - 1] : ""
     }
-
-    static func monthText(_ date: Date) -> String {
-        let m = monthNumber(date)
+    static func monthText(_ d: Date) -> String {
+        let m = monthNumber(d)
         return (1...12).contains(m) ? monthNames[m - 1] : ""
     }
-
-    static func full(_ date: Date) -> String {
-        let l = dayNumber(date)
-        if l == 1 { return monthText(date) }
-        return monthText(date) + dayText(date)
+    static func full(_ d: Date) -> String {
+        let n = dayNumber(d)
+        if n == 1 { return monthText(d) }
+        return monthText(d) + dayText(d)
     }
 }
 
 // ============================================================
-// 二十四节气（寿星公式）
+// 二十四节气
 // ============================================================
 
 enum SolarTerm {
@@ -209,7 +266,6 @@ enum SolarTerm {
         5.52, 21.04, 5.678, 21.37, 7.108, 22.83, 7.5, 23.13,
         7.646, 23.042, 8.318, 23.438, 7.438, 22.36, 7.18, 21.94,
     ]
-
     private static let fix: [Int: Int] = [200001: -1, 201601: 1, 202601: -1, 208201: 1]
 
     static func day(year: Int, index: Int) -> Int {
@@ -220,9 +276,9 @@ enum SolarTerm {
     }
 
     static func name(for date: Date) -> String? {
-        let c = Calendar(identifier: .gregorian)
-        let comp = c.dateComponents([.year, .month, .day], from: date)
-        guard let y = comp.year, let m = comp.month, let d = comp.day else { return nil }
+        let cal = Calendar(identifier: .gregorian)
+        let c = cal.dateComponents([.year, .month, .day], from: date)
+        guard let y = c.year, let m = c.month, let d = c.day else { return nil }
         for k in 0..<2 {
             let idx = (m - 1) * 2 + k
             if idx < 24, day(year: y, index: idx) == d { return names[idx] }
@@ -247,7 +303,6 @@ enum Festival {
         1201: "艾滋病日", 1204: "宪法日", 1213: "国家公祭日",
         1224: "平安夜", 1225: "圣诞节",
     ]
-
     private static let lunarFest: [Int: String] = [
         101: "春节", 115: "元宵", 202: "龙抬头",
         505: "端午", 707: "七夕", 715: "中元",
@@ -262,7 +317,6 @@ enum Festival {
         let nth: Int
         let name: String
     }
-
     private static let floating: [Floating] = [
         Floating(month: 5, weekday: 1, nth: 2, name: "母亲节"),
         Floating(month: 6, weekday: 1, nth: 3, name: "父亲节"),
@@ -353,12 +407,15 @@ struct MonthEntry: TimelineEntry {
 }
 
 struct MonthProvider: TimelineProvider {
-    private func monthStart(_ now: Date, offset: Int) -> Date {
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    private var cal: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        return c
+    }
+
+    private func shownYear(_ now: Date, offset: Int) -> Int {
         let base = cal.date(byAdding: .month, value: offset, to: now) ?? now
-        let comps = cal.dateComponents([.year, .month], from: base)
-        return cal.date(from: comps) ?? base
+        return cal.component(.year, from: base)
     }
 
     func placeholder(in context: Context) -> MonthEntry {
@@ -372,12 +429,14 @@ struct MonthProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<MonthEntry>) -> Void) {
         let now = Date()
         let offset = WidgetStore.monthOffset
-        var cal = Calendar(identifier: .gregorian)
-        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        let year = shownYear(now, offset: offset)
+        let shownMonth = cal.component(.month, from: cal.date(byAdding: .month, value: offset, to: now) ?? now)
 
-        let start = monthStart(now, offset: offset)
-        let comps = cal.dateComponents([.year, .month], from: start)
-        let bdays = BirthdaySource.fetch(year: comps.year ?? 2026, month: comps.month ?? 1)
+        // 农历/阳历换算 + 系统日历
+        var bdays = BirthdayResolver.resolve(year: year, extra: [])
+        for (k, v) in SystemBirthdays.fetch(year: year, month: shownMonth) where bdays[k] == nil {
+            bdays[k] = v
+        }
 
         let entry = MonthEntry(date: now, monthOffset: offset, birthdays: bdays)
         let next = cal.nextDate(after: now,
@@ -427,12 +486,10 @@ struct MonthView: View {
         let base = cal.startOfDay(for: entry.date)
         return cal.date(byAdding: .month, value: entry.monthOffset, to: base) ?? base
     }
-
     private var monthStart: Date {
-        let comps = cal.dateComponents([.year, .month], from: shownMonth)
-        return cal.date(from: comps) ?? shownMonth
+        let c = cal.dateComponents([.year, .month], from: shownMonth)
+        return cal.date(from: c) ?? shownMonth
     }
-
     private var monthTitle: String {
         let c = cal.dateComponents([.year, .month], from: monthStart)
         return "\(c.year ?? 0)年\(c.month ?? 0)月"
@@ -467,13 +524,11 @@ struct MonthView: View {
         cal.isDate(d, equalTo: monthStart, toGranularity: .month)
     }
     private func isToday(_ d: Date) -> Bool { cal.isDateInToday(d) }
-
     private func isSelected(_ d: Date) -> Bool {
         let s = WidgetStore.selectedStamp
         guard s > 0 else { return false }
         return abs(s - d.timeIntervalSince1970) < 1
     }
-
     private var anchorDate: Date {
         let s = WidgetStore.selectedStamp
         if s > 0 { return Date(timeIntervalSince1970: s) }
@@ -643,7 +698,7 @@ struct MonthView: View {
 }
 
 // ============================================================
-// Widget 声明（StaticConfiguration：按钮可用）
+// Widget
 // ============================================================
 
 struct RedCalendarWidget: Widget {
