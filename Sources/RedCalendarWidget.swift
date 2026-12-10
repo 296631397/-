@@ -44,8 +44,9 @@ enum ManualBirthdays {
 ///   阳历 01-16 结婚纪念日
 ///   农历 10-27 妈妈           ← 农历（会自动按年份换算）
 enum FileBirthdays {
-    static let autoFileName = "zwnl_birthdays.txt"
-    static let manualFileName = "manual_birthdays.txt"
+    /// 中文名优先，英文名兼容旧版本
+    static let autoNames = ["自动生日.txt", "zwnl_birthdays.txt"]
+    static let manualNames = ["手动生日.txt", "manual_birthdays.txt"]
     static let groupIDs = ["group.tang0508qq", "group.tang0508qqzz", "group.tang0508qq0"]
     private static let seps = CharacterSet(charactersIn: " ,\t，、|")
 
@@ -55,11 +56,18 @@ enum FileBirthdays {
                 .containerURL(forSecurityApplicationGroupIdentifier: g) else { continue }
             var items: [BirthItem] = []
             var found = false
-            for fn in [autoFileName, manualFileName] {
+            var seen = Set<String>()
+
+            for fn in autoNames + manualNames {
                 let url = base.appendingPathComponent(fn)
                 guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
                 found = true
-                items.append(contentsOf: parse(text))
+                for it in parse(text) {
+                    let key = "\(it.name)|\(it.isLunar)|\(it.month)|\(it.day)"
+                    if seen.contains(key) { continue }
+                    seen.insert(key)
+                    items.append(it)
+                }
             }
             if found { return items }
         }
@@ -193,6 +201,148 @@ enum SystemBirthdays {
             if n.isEmpty { continue }
             let k = fmt.string(from: e.startDate)
             if out[k] == nil { out[k] = n }
+        }
+        return out
+    }
+}
+
+// ============================================================
+// 节假日（休 / 班）
+//
+// 三层数据源，后者覆盖前者：
+//   1) 内置官方表（已录入 2026，来自国办发明电〔2025〕7号）
+//   2) iOS 自带的「中国大陆节假日」日历（有权限读到就用，能自动跟上每年调整）
+//   3) App Group 里的 zwnl_holidays.txt（你手动补未来年份用）
+//
+// txt 格式，每行一条，# 注释：
+//   2026-10-01 休
+//   2026-10-10 班
+// ============================================================
+
+enum HolidaySource {
+    /// 中文名优先，英文名兼容旧版本
+    static let fileNames = ["手动节假日.txt", "zwnl_holidays.txt"]
+    static let groupIDs = ["group.tang0508qq", "group.tang0508qqzz", "group.tang0508qq0"]
+
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    /// 内置官方表
+    private static func official(year: Int) -> [String: String] {
+        var d: [String: String] = [:]
+
+        func mark(_ from: Int, _ to: Int, _ tag: String, _ month: Int) {
+            guard from <= to else { return }
+            for day in from...to where day >= 1 && day <= 31 {
+                d[String(format: "%04d-%02d-%02d", year, month, day)] = tag
+            }
+        }
+
+        if year == 2026 {
+            mark(1, 3, "休", 1)      // 元旦
+            mark(4, 4, "班", 1)
+            mark(15, 23, "休", 2)    // 春节
+            mark(14, 14, "班", 2)
+            mark(28, 28, "班", 2)
+            mark(4, 6, "休", 4)      // 清明
+            mark(1, 5, "休", 5)      // 劳动节
+            mark(9, 9, "班", 5)
+            mark(19, 21, "休", 6)    // 端午
+            mark(25, 27, "休", 9)    // 中秋
+            mark(1, 7, "休", 10)     // 国庆
+            mark(20, 20, "班", 9)
+            mark(10, 10, "班", 10)
+        }
+        return d
+    }
+
+    /// iOS 自带节假日日历
+    private static func fromSystemCalendar(year: Int) -> [String: String] {
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status == .denied || status == .restricted || status == .notDetermined { return [:] }
+
+        let store = EKEventStore()
+        let cals = store.calendars(for: .event).filter { c in
+            let t = c.title
+            return t.contains("节假日") || t.contains("假日")
+                || t.localizedCaseInsensitiveContains("holiday")
+        }
+        guard !cals.isEmpty else { return [:] }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        var c = DateComponents()
+        c.year = year
+        c.month = 1
+        c.day = 1
+        guard let start = cal.date(from: c),
+              let end = cal.date(byAdding: .year, value: 1, to: start) else { return [:] }
+
+        let pred = store.predicateForEvents(withStart: start, end: end, calendars: cals)
+        var out: [String: String] = [:]
+        for e in store.events(matching: pred) {
+            let title = e.title ?? ""
+            if title.isEmpty { continue }
+            var tag: String? = nil
+            if title.contains("班") { tag = "班" }
+            else if title.contains("休") { tag = "休" }
+            else if e.isAllDay { tag = "休" }
+            guard let t = tag else { continue }
+
+            // 整天事件可能跨多天，逐天标记
+            var day = cal.startOfDay(for: e.startDate)
+            let last = cal.startOfDay(for: e.endDate)
+            var guardCount = 0
+            while day <= last && guardCount < 40 {
+                out[fmt.string(from: day)] = t
+                guard let nx = cal.date(byAdding: .day, value: 1, to: day) else { break }
+                day = nx
+                guardCount += 1
+            }
+        }
+        return out
+    }
+
+    /// App Group 里手工维护的 txt
+    private static func fromFile() -> [String: String] {
+        for g in groupIDs {
+            guard let base = FileManager.default
+                .containerURL(forSecurityApplicationGroupIdentifier: g) else { continue }
+
+            var out: [String: String] = [:]
+            var found = false
+            for fn in fileNames {
+                let url = base.appendingPathComponent(fn)
+                guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+                found = true
+                for raw in text.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+                    let line = raw.trimmingCharacters(in: .whitespaces)
+                    if line.isEmpty || line.hasPrefix("#") { continue }
+                    let parts = line.components(separatedBy: CharacterSet(charactersIn: " ,\t，、|"))
+                        .filter { !$0.isEmpty }
+                    guard parts.count >= 2 else { continue }
+                    let key = parts[0]
+                    guard key.count >= 8 else { continue }
+                    let tag = parts[1].contains("班") ? "班" : "休"
+                    out[key] = tag
+                }
+            }
+            if found && !out.isEmpty { return out }
+        }
+        return [:]
+    }
+
+    /// 合并三层：官方表 → iOS 日历 → txt
+    static func fetch(year: Int) -> [String: String] {
+        var out = official(year: year)
+        for (k, v) in fromSystemCalendar(year: year) { out[k] = v }
+        for (k, v) in fromFile() where k.hasPrefix(String(format: "%04d-", year)) {
+            out[k] = v
         }
         return out
     }
@@ -404,6 +554,8 @@ struct MonthEntry: TimelineEntry {
     let date: Date
     let monthOffset: Int
     let birthdays: [String: String]
+    /// ["2026-10-01": "休", "2026-10-10": "班"]
+    let holidays: [String: String]
 }
 
 struct MonthProvider: TimelineProvider {
@@ -419,11 +571,12 @@ struct MonthProvider: TimelineProvider {
     }
 
     func placeholder(in context: Context) -> MonthEntry {
-        MonthEntry(date: .now, monthOffset: 0, birthdays: [:])
+        MonthEntry(date: .now, monthOffset: 0, birthdays: [:], holidays: [:])
     }
 
     func getSnapshot(in context: Context, completion: @escaping (MonthEntry) -> Void) {
-        completion(MonthEntry(date: .now, monthOffset: WidgetStore.monthOffset, birthdays: [:]))
+        completion(MonthEntry(date: .now, monthOffset: WidgetStore.monthOffset,
+                              birthdays: [:], holidays: [:]))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<MonthEntry>) -> Void) {
@@ -438,10 +591,15 @@ struct MonthProvider: TimelineProvider {
             bdays[k] = v
         }
 
-        let entry = MonthEntry(date: now, monthOffset: offset, birthdays: bdays)
-        let next = cal.nextDate(after: now,
-                                matching: DateComponents(hour: 0, minute: 5),
-                                matchingPolicy: .nextTime) ?? now.addingTimeInterval(3600)
+        // 节假日
+        let hdays = HolidaySource.fetch(year: year)
+
+        let entry = MonthEntry(date: now, monthOffset: offset,
+                               birthdays: bdays, holidays: hdays)
+
+        // 兜底：每 15 分钟重读一次，保证 App 里改完生日后能自动反映
+        // （注入模块还会主动调 reloadAllTimelines，那条是即时的）
+        let next = now.addingTimeInterval(15 * 60)
         completion(Timeline(entries: [entry], policy: .after(next)))
     }
 }
@@ -457,6 +615,7 @@ private let kLunarGray = Color(red: 0.62, green: 0.60, blue: 0.58)
 private let kRed = Color(red: 0.88, green: 0.23, blue: 0.19)
 private let kGreen = Color(red: 0.29, green: 0.62, blue: 0.33)
 private let kPurple = Color(red: 0.55, green: 0.28, blue: 0.72)
+private let kOrange = Color(red: 0.95, green: 0.55, blue: 0.15)
 private let kOutGray = Color(red: 0.80, green: 0.79, blue: 0.78)
 
 // ============================================================
@@ -537,6 +696,10 @@ struct MonthView: View {
 
     private func birthday(_ d: Date) -> String? {
         entry.birthdays[Self.keyFmt.string(from: d)]
+    }
+
+    private func holidayTag(_ d: Date) -> String? {
+        entry.holidays[Self.keyFmt.string(from: d)]
     }
 
     private func subText(_ d: Date) -> String {
@@ -675,8 +838,24 @@ struct MonthView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(cellBackground(d))
+            .overlay(alignment: .topTrailing) {
+                holidayBadge(d)
+            }
         }
         .buttonStyle(.plain)
+    }
+
+    /// 右上角「休 / 班」小圆标
+    @ViewBuilder
+    private func holidayBadge(_ d: Date) -> some View {
+        if let tag = holidayTag(d) {
+            Text(tag)
+                .font(.system(size: 8.5, weight: .bold))
+                .foregroundColor(.white)
+                .frame(width: 13, height: 13)
+                .background(Circle().fill(tag == "班" ? kOrange : kGreen))
+                .offset(x: -1, y: 1)
+        }
     }
 
     @ViewBuilder
@@ -708,10 +887,13 @@ struct RedCalendarWidget: Widget {
         StaticConfiguration(kind: kind, provider: MonthProvider()) { entry in
             MonthView(entry: entry)
                 .unredacted()
+                // 点日期格子 → 由 Button 拦截，只做高亮
+                // 点其它任何地方 → 打开中华万年历
+                .widgetURL(URL(string: "zhwnl://"))
                 .containerBackground(for: .widget) { Color.white }
         }
         .configurationDisplayName("红历月历")
-        .description("左右切月 · 今回今天 · 显示生日")
+        .description("左右切月 · 今回今天 · 点日期高亮 · 点空白进 App")
         .supportedFamilies([.systemLarge, .systemExtraLarge])
         .contentMarginsDisabled()
     }
